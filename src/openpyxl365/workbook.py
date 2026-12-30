@@ -47,6 +47,10 @@ from openpyxl365.ooxml_drawings import (
     restore_drawing_relationship,
     restore_worksheet_drawing,
 )
+from openpyxl365.ooxml_rich_data import (
+    discover_rich_data_media,
+    restore_rich_data_media,
+)
 from openpyxl365.ooxml_data_validations import (
     discover_extended_data_validations,
     restore_extended_data_validations,
@@ -389,9 +393,9 @@ def _discover_package_state(path: Path) -> dict[str, Any]:
             for name in archive.namelist()
             if name.startswith(RICH_DATA_PART_PREFIX)
         }
-        preserved_package_parts.update(
-            {name: archive.read(name) for name in rich_data_parts}
-        )
+        rich_parts = {name: archive.read(name) for name in rich_data_parts}
+        rich_media = discover_rich_data_media(archive, rich_parts)
+        preserved_package_parts.update(rich_parts)
         workbook_relationships = fromstring(
             archive.read("xl/_rels/workbook.xml.rels")
         )
@@ -426,7 +430,7 @@ def _discover_package_state(path: Path) -> dict[str, Any]:
             threaded_comment_state["workbook_relationships"]
         )
         rich_data_content_types = _discover_content_types_for_parts(
-            archive, rich_data_parts | python_parts
+            archive, rich_data_parts | python_parts | set(rich_media)
         )
         metadata_xml = (
             archive.read("xl/metadata.xml")
@@ -493,6 +497,7 @@ def _discover_package_state(path: Path) -> dict[str, Any]:
 
         return {
             "preserved_package_parts": preserved_package_parts,
+            "rich_media": rich_media,
             "preserved_content_types": _merge_content_type_snapshots(
                 drawing_state["content_types"],
                 rich_data_content_types,
@@ -760,6 +765,7 @@ def _rewrite_package(
     preserved_cell_attributes: dict[str, dict[str, dict[str, str]]],
     preserved_formula_attributes: dict[str, dict[str, dict[str, Any]]],
     preserved_package_parts: dict[str, bytes],
+    rich_media: dict[str, bytes],
     preserved_content_types: dict[str, dict[str, str]],
     preserved_workbook_relationships: list[dict[str, str]],
     worksheet_drawings: dict[str, dict[str, str]],
@@ -770,6 +776,12 @@ def _rewrite_package(
     with ZipFile(source, "r") as archive:
         sheet_parts = _sheet_part_map(archive)
         replacements: dict[str, bytes] = dict(preserved_package_parts)
+        preserved_content_types = {
+            name: dict(values) for name, values in preserved_content_types.items()
+        }
+        restore_rich_data_media(
+            archive, replacements, rich_media, preserved_content_types
+        )
         if metadata_xml is not None or preserved_workbook_relationships:
             replacements["xl/_rels/workbook.xml.rels"] = _patch_relationships(
                 archive.read("xl/_rels/workbook.xml.rels"),
@@ -908,6 +920,7 @@ class Excel365Workbook:
         self._preserved_package_parts: dict[str, bytes] = dict(
             package_state.get("preserved_package_parts", {})
         )
+        self._rich_media: dict[str, bytes] = dict(package_state.get("rich_media", {}))
         self._preserved_content_types: dict[str, dict[str, str]] = {
             name: dict(values)
             for name, values in package_state.get(
@@ -1382,6 +1395,7 @@ class Excel365Workbook:
                     preserved_cell_attributes=self._preserved_cell_attributes,
                     preserved_formula_attributes=self._preserved_formula_attributes,
                     preserved_package_parts=self._preserved_package_parts,
+                    rich_media=self._rich_media,
                     preserved_content_types=self._preserved_content_types,
                     preserved_workbook_relationships=(
                         self._preserved_workbook_relationships
